@@ -36,23 +36,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16
-        run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer \
-            || sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer \
-            || true
-          xcodebuild -version
-
       - name: Prepare Free Personal Apple ID Entitlements & Generate Xcode Project
         run: |
           if [ ! -f project.yml ] && [ -f deli-apple/project.yml ]; then
-            echo "PROJECT_DIR=deli-apple" >> "$GITHUB_ENV"
+            PROJECT_DIR="deli-apple"
           else
-            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+            PROJECT_DIR="."
           fi
-
-      - name: Build Unsigned Release iOS App (arm64)
-        run: |
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
           cd "$PROJECT_DIR"
 
           # Free ($0) Personal Apple IDs do not support the paid com.apple.developer.applesignin
@@ -85,6 +76,42 @@ jobs:
           fi
           xcodegen generate
 
+      - name: Select Xcode With Installed iOS Platform
+        run: |
+          cd "$PROJECT_DIR"
+          DEFAULT_DEV_DIR=$(xcode-select -p)
+          echo "Runner default Xcode: $DEFAULT_DEV_DIR"
+
+          check_ios_dest() {
+            local out
+            out=$(xcodebuild -project Deli2027.xcodeproj -scheme DeliApp -showdestinations -skipPackageResolution 2>&1 || true)
+            echo "$out" | grep -F "name:Any iOS Device" | grep -qv "error:"
+          }
+
+          if check_ios_dest; then
+            echo "Default Xcode has Any iOS Device platform ready."
+          else
+            FOUND_XCODE=""
+            for xc in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr); do
+              echo "Testing $xc ..."
+              sudo xcode-select -s "$xc/Contents/Developer" || continue
+              if check_ios_dest; then
+                FOUND_XCODE="$xc"
+                echo "Selected $xc with installed iOS platform."
+                break
+              fi
+            done
+            if [ -z "$FOUND_XCODE" ]; then
+              sudo xcode-select -s "$DEFAULT_DEV_DIR" || true
+              echo "Downloading iOS platform for default Xcode..."
+              xcodebuild -downloadPlatform iOS
+            fi
+          fi
+          xcodebuild -version
+
+      - name: Build Unsigned Release iOS App (arm64)
+        run: |
+          cd "$PROJECT_DIR"
           xcodebuild build \
             -project Deli2027.xcodeproj \
             -scheme DeliApp \
@@ -213,11 +240,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select Xcode 16 & Generate Project
+      - name: Generate Project & Select Xcode With Installed iOS Platform
         run: |
-          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer \
-            || sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer \
-            || true
           if [ ! -f project.yml ] && [ -f deli-apple/project.yml ]; then
             echo "PROJECT_DIR=deli-apple" >> "$GITHUB_ENV"
             cd deli-apple
@@ -228,6 +252,28 @@ jobs:
             brew install xcodegen
           fi
           xcodegen generate
+
+          DEFAULT_DEV_DIR=$(xcode-select -p)
+          check_ios_dest() {
+            local out
+            out=$(xcodebuild -project Deli2027.xcodeproj -scheme DeliApp -showdestinations -skipPackageResolution 2>&1 || true)
+            echo "$out" | grep -F "name:Any iOS Device" | grep -qv "error:"
+          }
+          if ! check_ios_dest; then
+            FOUND_XCODE=""
+            for xc in $(ls -d /Applications/Xcode*.app 2>/dev/null | sort -Vr); do
+              sudo xcode-select -s "$xc/Contents/Developer" || continue
+              if check_ios_dest; then
+                FOUND_XCODE="$xc"
+                break
+              fi
+            done
+            if [ -z "$FOUND_XCODE" ]; then
+              sudo xcode-select -s "$DEFAULT_DEV_DIR" || true
+              xcodebuild -downloadPlatform iOS
+            fi
+          fi
+          xcodebuild -version
 
       - name: Install Apple Distribution Certificate & Provisioning Profiles
         env:
