@@ -1,0 +1,319 @@
+name: Build deli 2027 Free Sideload .ipa & App Store Connect
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      build_free_sideload_ipa:
+        description: 'Build FREE unsigned .ipa for SideStore / AltStore / Sideloadly ($0, no Apple secrets needed)'
+        required: false
+        default: true
+        type: boolean
+      upload_to_testflight:
+        description: 'Sign & upload to TestFlight / App Store Connect (requires $99 Apple Developer secrets)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  # ============================================================================
+  # JOB 1 (DEFAULT — $0 FREE): Builds downloadable arm64 .ipa artifacts with
+  # ZERO Apple secrets required, ready for SideStore, AltStore, or Sideloadly.
+  # ============================================================================
+  build-free-sideload-ipa:
+    name: Build Free Sideload .ipa (SideStore / AltStore / Sideloadly)
+    runs-on: macos-15
+    if: ${{ github.event_name != 'workflow_dispatch' || github.event.inputs.build_free_sideload_ipa != 'false' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer \
+            || sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer \
+            || true
+          xcodebuild -version
+
+      - name: Prepare Free Personal Apple ID Entitlements & Generate Xcode Project
+        run: |
+          if [ ! -f project.yml ] && [ -f deli-apple/project.yml ]; then
+            echo "PROJECT_DIR=deli-apple" >> "$GITHUB_ENV"
+          else
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Unsigned Release iOS App (arm64)
+        run: |
+          cd "$PROJECT_DIR"
+
+          # Free ($0) Personal Apple IDs do not support the paid com.apple.developer.applesignin
+          # capability; keeping only App Groups prevents AltStore/SideStore portal errors.
+          cat > "$RUNNER_TEMP/FreeAppGroup.entitlements" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>com.apple.security.application-groups</key>
+            <array>
+              <string>group.com.deli.planner2027</string>
+            </array>
+          </dict>
+          </plist>
+          EOF
+
+          cat > "$RUNNER_TEMP/FreeEmpty.entitlements" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict/>
+          </plist>
+          EOF
+
+          cp "$RUNNER_TEMP/FreeAppGroup.entitlements" DeliApp/DeliApp.entitlements
+
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+          xcodebuild build \
+            -project Deli2027.xcodeproj \
+            -scheme DeliApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedDataFree" \
+            DEVELOPMENT_TEAM="" \
+            CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Package & Ad-Hoc Pseudo-Sign Sideloadable .ipa Files
+        run: |
+          PRODUCTS_DIR="$RUNNER_TEMP/DerivedDataFree/Build/Products/Release-iphoneos"
+          APP_BUNDLE=$(find "$PRODUCTS_DIR" -maxdepth 1 -name "*.app" -print -quit)
+          if [ -z "$APP_BUNDLE" ] || [ ! -d "$APP_BUNDLE" ]; then
+            echo "Error: Could not find built .app bundle in $PRODUCTS_DIR"
+            ls -la "$PRODUCTS_DIR" || true
+            exit 1
+          fi
+
+          APP_BASENAME=$(basename "$APP_BUNDLE")
+          OUT_DIR="$RUNNER_TEMP/ipa-output"
+          mkdir -p "$OUT_DIR"
+
+          # --------------------------------------------------------------------
+          # 1. Full Edition: deli-2027-sideload-with-widgets.ipa
+          #    Includes DeliWidgets.appex (Home Screen & Lock Screen widgets).
+          #    Uses 2 of your 10 free weekly Apple App IDs in SideStore/AltStore.
+          # --------------------------------------------------------------------
+          STAGE_FULL="$RUNNER_TEMP/stage-full"
+          mkdir -p "$STAGE_FULL/Payload"
+          cp -R "$APP_BUNDLE" "$STAGE_FULL/Payload/$APP_BASENAME"
+          rm -rf "$STAGE_FULL/Payload/$APP_BASENAME/_CodeSignature"
+
+          if [ -d "$STAGE_FULL/Payload/$APP_BASENAME/Frameworks" ]; then
+            find "$STAGE_FULL/Payload/$APP_BASENAME/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' fw; do
+              codesign --force --sign - --timestamp=none "$fw"
+            done
+          fi
+
+          if [ -d "$STAGE_FULL/Payload/$APP_BASENAME/PlugIns" ]; then
+            find "$STAGE_FULL/Payload/$APP_BASENAME/PlugIns" -maxdepth 1 -name "*.appex" -print0 | while IFS= read -r -d '' appex; do
+              rm -rf "$appex/_CodeSignature"
+              if [ -d "$appex/Frameworks" ]; then
+                find "$appex/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' exf; do
+                  codesign --force --sign - --timestamp=none "$exf"
+                done
+              fi
+              codesign --force --sign - --entitlements "$RUNNER_TEMP/FreeAppGroup.entitlements" --timestamp=none "$appex"
+            done
+          fi
+
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/FreeAppGroup.entitlements" --timestamp=none "$STAGE_FULL/Payload/$APP_BASENAME"
+          (cd "$STAGE_FULL" && zip -qry "$OUT_DIR/deli-2027-sideload-with-widgets.ipa" Payload)
+
+          # --------------------------------------------------------------------
+          # 2. Lite Edition: deli-2027-sideload-lite.ipa
+          #    Strips PlugIns/ and App Group capability so it uses only 1 free
+          #    Apple App ID and installs cleanly in Sideloadly / AltStore / SideStore
+          #    even when your 10-App-ID weekly quota is nearly full.
+          # --------------------------------------------------------------------
+          STAGE_LITE="$RUNNER_TEMP/stage-lite"
+          mkdir -p "$STAGE_LITE/Payload"
+          cp -R "$APP_BUNDLE" "$STAGE_LITE/Payload/$APP_BASENAME"
+          rm -rf "$STAGE_LITE/Payload/$APP_BASENAME/PlugIns" "$STAGE_LITE/Payload/$APP_BASENAME/_CodeSignature"
+
+          if [ -d "$STAGE_LITE/Payload/$APP_BASENAME/Frameworks" ]; then
+            find "$STAGE_LITE/Payload/$APP_BASENAME/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -print0 | while IFS= read -r -d '' fw; do
+              codesign --force --sign - --timestamp=none "$fw"
+            done
+          fi
+
+          codesign --force --sign - --entitlements "$RUNNER_TEMP/FreeEmpty.entitlements" --timestamp=none "$STAGE_LITE/Payload/$APP_BASENAME"
+          (cd "$STAGE_LITE" && zip -qry "$OUT_DIR/deli-2027-sideload-lite.ipa" Payload)
+
+          ls -lh "$OUT_DIR"
+
+      - name: Upload Free Sideloadable .ipa Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deli-2027-free-sideload-ipa
+          path: ${{ runner.temp }}/ipa-output/*.ipa
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Attach .ipa Files to GitHub Release (when pushing v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ runner.temp }}/ipa-output/*.ipa
+          generate_release_notes: true
+
+      - name: Write Sideloading Guide to Run Summary
+        run: |
+          cat >> "$GITHUB_STEP_SUMMARY" <<'EOF'
+          ## deli · 2027 — Free Sideload `.ipa` Ready ($0, No Paid Apple Account Required)
+
+          Scroll down to **Artifacts** on this workflow run page and download **`deli-2027-free-sideload-ipa`**. Inside the zip are two ready-to-install iOS `.ipa` packages:
+
+          | File | Best For | Free Apple ID Quota Used |
+          | :--- | :--- | :--- |
+          | **`deli-2027-sideload-with-widgets.ipa`** | **SideStore / AltStore** with native Home Screen & Lock Screen Calendar + Prayer Countdown widgets | 2 App IDs + 1 App Group |
+          | **`deli-2027-sideload-lite.ipa`** | **Sideloadly / SideStore / AltStore** when conserving your 10-per-week free App IDs | 1 App ID (no extensions) |
+
+          ### How to Install on Your iPhone for $0
+          1. **SideStore (Recommended — auto-refreshes on iPhone over Wi-Fi, no PC needed after setup)**:
+             Unzip the artifact in the iPhone **Files** app → tap **My Apps → `+`** in SideStore → select `deli-2027-sideload-with-widgets.ipa` → choose **Keep App Extensions**.
+          2. **AltStore (Mac / Windows)**:
+             Open AltStore on your iPhone → **My Apps → `+`** → select `deli-2027-sideload-with-widgets.ipa`.
+          3. **Sideloadly (Windows / Mac)**:
+             Connect your iPhone, drag `deli-2027-sideload-lite.ipa` (or `deli-2027-sideload-with-widgets.ipa`) into Sideloadly, enter your regular free Apple ID, and click **Start** (on iPhone, trust your Apple ID once under **Settings → General → VPN & Device Management**).
+          EOF
+
+  # ============================================================================
+  # JOB 2 (OPTIONAL — $99 APPLE DEVELOPER PROGRAM): Archives, signs with Apple
+  # Distribution certificates, and uploads directly to TestFlight / App Store.
+  # ============================================================================
+  publish-appstore-connect:
+    name: Archive & Upload Signed .ipa to App Store Connect
+    runs-on: macos-15
+    if: ${{ github.event.inputs.upload_to_testflight == 'true' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select Xcode 16 & Generate Project
+        run: |
+          sudo xcode-select -s /Applications/Xcode_16.2.app/Contents/Developer \
+            || sudo xcode-select -s /Applications/Xcode_16.app/Contents/Developer \
+            || true
+          if [ ! -f project.yml ] && [ -f deli-apple/project.yml ]; then
+            echo "PROJECT_DIR=deli-apple" >> "$GITHUB_ENV"
+            cd deli-apple
+          else
+            echo "PROJECT_DIR=." >> "$GITHUB_ENV"
+          fi
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen generate
+
+      - name: Install Apple Distribution Certificate & Provisioning Profiles
+        env:
+          BUILD_CERTIFICATE_BASE64: ${{ secrets.BUILD_CERTIFICATE_BASE64 }}
+          P12_PASSWORD: ${{ secrets.P12_PASSWORD }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+          APP_PROVISION_PROFILE_BASE64: ${{ secrets.APP_PROVISION_PROFILE_BASE64 }}
+          WIDGET_PROVISION_PROFILE_BASE64: ${{ secrets.WIDGET_PROVISION_PROFILE_BASE64 }}
+        run: |
+          CERTIFICATE_PATH=$RUNNER_TEMP/build_certificate.p12
+          APP_PP_PATH=$RUNNER_TEMP/app.mobileprovision
+          WIDGET_PP_PATH=$RUNNER_TEMP/widget.mobileprovision
+          KEYCHAIN_PATH=$RUNNER_TEMP/app-signing.keychain-db
+
+          echo -n "$BUILD_CERTIFICATE_BASE64" | base64 --decode -o "$CERTIFICATE_PATH"
+          echo -n "$APP_PROVISION_PROFILE_BASE64" | base64 --decode -o "$APP_PP_PATH"
+          echo -n "$WIDGET_PROVISION_PROFILE_BASE64" | base64 --decode -o "$WIDGET_PP_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+
+          security import "$CERTIFICATE_PATH" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple: -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+
+          mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+          APP_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(/usr/bin/security cms -D -i "$APP_PP_PATH"))
+          WIDGET_UUID=$(/usr/libexec/PlistBuddy -c "Print UUID" /dev/stdin <<< $(/usr/bin/security cms -D -i "$WIDGET_PP_PATH"))
+          cp "$APP_PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$APP_UUID".mobileprovision
+          cp "$WIDGET_PP_PATH" ~/Library/MobileDevice/Provisioning\ Profiles/"$WIDGET_UUID".mobileprovision
+          echo "APP_PROFILE_UUID=$APP_UUID" >> "$GITHUB_ENV"
+          echo "WIDGET_PROFILE_UUID=$WIDGET_UUID" >> "$GITHUB_ENV"
+
+      - name: Archive & Export Signed App Store .ipa
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APP_BUNDLE_ID: ${{ secrets.APP_BUNDLE_ID || 'com.deli.planner2027' }}
+          WIDGET_BUNDLE_ID: ${{ secrets.WIDGET_BUNDLE_ID || 'com.deli.planner2027.widgets' }}
+        run: |
+          cd "$PROJECT_DIR"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>app-store-connect</string>
+            <key>teamID</key>
+            <string>${APPLE_TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>${APP_BUNDLE_ID}</key>
+              <string>${APP_PROFILE_UUID}</string>
+              <key>${WIDGET_BUNDLE_ID}</key>
+              <string>${WIDGET_PROFILE_UUID}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild archive \
+            -project Deli2027.xcodeproj \
+            -scheme DeliApp \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Deli2027.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID"
+
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Deli2027.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export"
+
+      - name: Upload .ipa to TestFlight & App Store Connect
+        env:
+          APPSTORE_ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+          APPSTORE_KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          APPSTORE_PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+        run: |
+          mkdir -p ~/.appstoreconnect/private_keys
+          echo "$APPSTORE_PRIVATE_KEY" > ~/.appstoreconnect/private_keys/AuthKey_${APPSTORE_KEY_ID}.p8
+          IPA_FILE=$(ls "$RUNNER_TEMP"/export/*.ipa | head -n 1)
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_FILE" \
+            --apiKey "$APPSTORE_KEY_ID" \
+            --apiIssuer "$APPSTORE_ISSUER_ID"
